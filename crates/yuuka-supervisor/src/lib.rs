@@ -26,7 +26,10 @@ pub use tenants::{
     RegistryBotRuntime, RegistryBotViewRuntime, RegistryDiscordLive, RegistryLifecycle,
     TenantRegistry,
 };
-pub use tool_registry::{build_native_provider, build_tool_registry};
+pub use tool_registry::{
+    build_native_provider, build_native_provider_with_calendar, build_tool_registry,
+    build_tool_registry_with_calendar,
+};
 pub use ws::ws_routes;
 
 /// 完成アプリのルータを組み立てる（フレームワーク + 認証発行 + 会話 WS + 全ドメイン + 任意の静的配信 + 共通レイヤ）。

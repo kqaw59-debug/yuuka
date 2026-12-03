@@ -20,6 +20,23 @@ pub struct CalendarSummary {
     pub summary: String,
 }
 
+/// Google Calendar の予定（時刻指定は RFC3339、終日予定は `YYYY-MM-DD`）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CalendarEvent {
+    pub id: String,
+    pub summary: String,
+    pub start: String,
+    pub end: String,
+    pub all_day: bool,
+}
+
+/// Google Calendar の予定取得結果。`has_more` は次ページの存在を示す。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CalendarEventsPage {
+    pub events: Vec<CalendarEvent>,
+    pub has_more: bool,
+}
+
 /// OAuth トークン交換の結果（refresh_token は再同意が無いと来ないため `Option`）。
 #[derive(Debug, Clone, Default)]
 pub struct GoogleTokens {
@@ -76,7 +93,7 @@ impl GoogleOAuthPort for NullGoogleOAuth {
     }
 }
 
-/// Google Calendar のポート（キャッシュ済み一覧の取得 + アカウント別一覧 + キャッシュ無効化）。
+/// Google Calendar のポート（カレンダー/予定の読み取り + キャッシュ無効化）。
 #[async_trait]
 pub trait CalendarPort: Send + Sync {
     /// ユーザーの primary アカウント基準のキャッシュ済みカレンダー一覧（`/api/status`）。
@@ -87,6 +104,16 @@ pub trait CalendarPort: Send + Sync {
         user_id: &str,
         account_id: i64,
     ) -> Result<Vec<CalendarSummary>, GoogleError>;
+    /// 特定アカウントの指定カレンダーから、指定期間内の予定を読み取る。
+    /// `time_min` / `time_max` は RFC3339 形式で、`time_max` は排他的。
+    async fn list_events_for_account(
+        &self,
+        user_id: &str,
+        account_id: i64,
+        calendar_id: &str,
+        time_min: &str,
+        time_max: &str,
+    ) -> Result<CalendarEventsPage, GoogleError>;
     /// ユーザー単位のカレンダーキャッシュを無効化する。
     fn invalidate_user(&self, user_id: &str);
     /// アカウント単位のカレンダーキャッシュを無効化する。
@@ -107,6 +134,16 @@ impl CalendarPort for NullCalendar {
         _account_id: i64,
     ) -> Result<Vec<CalendarSummary>, GoogleError> {
         Ok(Vec::new())
+    }
+    async fn list_events_for_account(
+        &self,
+        _user_id: &str,
+        _account_id: i64,
+        _calendar_id: &str,
+        _time_min: &str,
+        _time_max: &str,
+    ) -> Result<CalendarEventsPage, GoogleError> {
+        Err(GoogleError::NotConfigured)
     }
     fn invalidate_user(&self, _user_id: &str) {}
     fn invalidate_account(&self, _account_id: i64) {}

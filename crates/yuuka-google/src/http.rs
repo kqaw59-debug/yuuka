@@ -25,7 +25,10 @@ use async_trait::async_trait;
 use yuuka_crypto::SystemCrypto;
 use yuuka_web::Db;
 
-use crate::ports::{CalendarPort, CalendarSummary, GoogleError, GoogleOAuthPort, GoogleTokens};
+use crate::ports::{
+    CalendarEvent, CalendarEventsPage, CalendarPort, CalendarSummary, GoogleError, GoogleOAuthPort,
+    GoogleTokens,
+};
 use crate::repo;
 
 /// カレンダーキャッシュの TTL（Node `CACHE_TTL = 5 * 60 * 1000`）。
@@ -41,13 +44,17 @@ const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 const USERINFO_ENDPOINT: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 /// calendarList エンドポイント（利用可能カレンダー一覧）。
 const CALENDAR_LIST_ENDPOINT: &str = "https://www.googleapis.com/calendar/v3/users/me/calendarList";
+/// Calendar Events API エンドポイント。
+const CALENDAR_EVENTS_ENDPOINT: &str = "https://www.googleapis.com/calendar/v3/calendars";
+/// 1回の予定取得で取得する最大件数。
+const EVENTS_MAX_RESULTS: &str = "100";
 
 /// 同意画面で要求する OAuth スコープ（Node `GOOGLE_OAUTH_SCOPES`・並び順も一致）。
 const OAUTH_SCOPES: &[&str] = &[
     "openid",
     "https://www.googleapis.com/auth/userinfo.email",
     "https://www.googleapis.com/auth/userinfo.profile",
-    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/calendar.readonly",
     "https://www.googleapis.com/auth/drive.file",
 ];
 
@@ -155,6 +162,47 @@ impl GoogleHttpClient {
         Ok(parse_calendar_list(&body))
     }
 
+    /// 指定カレンダーの予定を読み取る（GET のみ・最大100件）。
+    async fn fetch_calendar_events(
+        &self,
+        access_token: &str,
+        calendar_id: &str,
+        time_min: &str,
+        time_max: &str,
+    ) -> Result<CalendarEventsPage, GoogleError> {
+        let url = format!(
+            "{}/{}/events",
+            CALENDAR_EVENTS_ENDPOINT,
+            encode_component(calendar_id)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .query(&[
+                ("timeMin", time_min),
+                ("timeMax", time_max),
+                ("singleEvents", "true"),
+                ("orderBy", "startTime"),
+                ("maxResults", EVENTS_MAX_RESULTS),
+            ])
+            .bearer_auth(access_token)
+            .timeout(HTTP_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| GoogleError::Upstream(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(GoogleError::Upstream(format!(
+                "calendar events status {}",
+                resp.status()
+            )));
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| GoogleError::Upstream(e.to_string()))?;
+        parse_calendar_events(&body)
+    }
+
     /// primary アカウントの復号済みリフレッシュトークン経由でカレンダー一覧を取得する（キャッシュ非経由）。
     ///
     /// # Errors
@@ -172,6 +220,67 @@ impl GoogleHttpClient {
         let access = self.refresh_access_token(&refresh).await?;
         self.fetch_calendar_list(&access).await
     }
+}
+
+/// Calendar Events API の JSON を `CalendarEvent` へ写像する。
+/// キャンセル済み予定は除外し、終日予定は `date`、通常予定は `dateTime` を保持する。
+fn parse_calendar_events(body: &str) -> Result<CalendarEventsPage, GoogleError> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| GoogleError::Upstream("malformed calendar events response".to_owned()))?;
+    let has_more = value
+        .get("nextPageToken")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|token| !token.is_empty());
+    let Some(items) = value.get("items").and_then(serde_json::Value::as_array) else {
+        return Ok(CalendarEventsPage {
+            events: Vec::new(),
+            has_more,
+        });
+    };
+
+    let mut events = Vec::new();
+    for item in items {
+        if item.get("status").and_then(serde_json::Value::as_str) == Some("cancelled") {
+            continue;
+        }
+
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let summary = item
+            .get("summary")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("(タイトルなし)");
+
+        let read_boundary = |key: &str| -> Option<(String, bool)> {
+            let boundary = item.get(key)?;
+            if let Some(date_time) = boundary.get("dateTime").and_then(serde_json::Value::as_str) {
+                return Some((date_time.to_owned(), false));
+            }
+            boundary
+                .get("date")
+                .and_then(serde_json::Value::as_str)
+                .map(|date| (date.to_owned(), true))
+        };
+
+        let (Some((start, all_day)), Some((end, end_all_day))) =
+            (read_boundary("start"), read_boundary("end"))
+        else {
+            continue;
+        };
+        if all_day != end_all_day {
+            continue;
+        }
+
+        events.push(CalendarEvent {
+            id: id.to_owned(),
+            summary: summary.to_owned(),
+            start,
+            end,
+            all_day,
+        });
+    }
+    Ok(CalendarEventsPage { events, has_more })
 }
 
 /// `encodeURIComponent` 相当（クエリ値用の最小パーセントエンコード・`search.rs` と同一規則）。
@@ -356,6 +465,32 @@ impl CalendarPort for GoogleHttpClient {
         self.fetch_calendar_list(&access).await
     }
 
+    async fn list_events_for_account(
+        &self,
+        user_id: &str,
+        account_id: i64,
+        calendar_id: &str,
+        time_min: &str,
+        time_max: &str,
+    ) -> Result<CalendarEventsPage, GoogleError> {
+        let tokens = repo::get_account_tokens(&self.db, account_id)
+            .await
+            .map_err(|e| GoogleError::Upstream(e.to_string()))?
+            .ok_or(GoogleError::NotConfigured)?;
+        let (owner, enc, iv, tag) = tokens;
+        // 越権チェック: 対象アカウントの所有者が呼び出しユーザーと一致すること。
+        if owner != user_id {
+            return Err(GoogleError::NotConfigured);
+        }
+        let refresh = self
+            .crypto
+            .decrypt_text(&enc, &iv, &tag)
+            .map_err(|e| GoogleError::Upstream(e.to_string()))?;
+        let access = self.refresh_access_token(&refresh).await?;
+        self.fetch_calendar_events(&access, calendar_id, time_min, time_max)
+            .await
+    }
+
     fn invalidate_user(&self, user_id: &str) {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(user_id);
@@ -374,8 +509,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        cache_entry_is_fresh, encode_component, parse_access_token, parse_calendar_list,
-        parse_email, parse_tokens, CalendarSummary, CACHE_TTL, OAUTH_SCOPES,
+        cache_entry_is_fresh, encode_component, parse_access_token, parse_calendar_events,
+        parse_calendar_list, parse_email, parse_tokens, CalendarSummary, CACHE_TTL, OAUTH_SCOPES,
     };
 
     // auth_url は self（client_id）に依存するため、生成規則を純関数で再現して厳密検証する。
@@ -398,7 +533,7 @@ mod tests {
                 "openid",
                 "https://www.googleapis.com/auth/userinfo.email",
                 "https://www.googleapis.com/auth/userinfo.profile",
-                "https://www.googleapis.com/auth/calendar",
+                "https://www.googleapis.com/auth/calendar.readonly",
                 "https://www.googleapis.com/auth/drive.file",
             ]
         );
@@ -427,7 +562,7 @@ mod tests {
         let expected_scope = "scope=openid%20".to_owned()
             + "https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email%20"
             + "https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.profile%20"
-            + "https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar%20"
+            + "https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.readonly%20"
             + "https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.file";
         assert!(url.contains(&expected_scope));
     }
@@ -534,5 +669,93 @@ mod tests {
         assert!(parse_calendar_list(r#"{"kind":"x"}"#).is_empty());
         assert!(parse_calendar_list("nope").is_empty());
         assert!(parse_calendar_list(r#"{"items":[]}"#).is_empty());
+    }
+
+    #[test]
+    fn parse_calendar_events_maps_timed_and_all_day_events() {
+        let body = r#"{
+            "items": [
+                {
+                    "id": "timed-1",
+                    "summary": "打ち合わせ",
+                    "start": {"dateTime": "2026-12-04T10:00:00+09:00"},
+                    "end": {"dateTime": "2026-12-04T11:00:00+09:00"}
+                },
+                {
+                    "id": "all-day-1",
+                    "summary": "休日",
+                    "start": {"date": "2026-12-05"},
+                    "end": {"date": "2026-12-06"}
+                }
+            ]
+        }"#;
+
+        let page = parse_calendar_events(body).expect("valid response");
+        assert!(!page.has_more);
+        assert_eq!(page.events.len(), 2);
+        assert_eq!(
+            page.events[0],
+            super::CalendarEvent {
+                id: "timed-1".to_owned(),
+                summary: "打ち合わせ".to_owned(),
+                start: "2026-12-04T10:00:00+09:00".to_owned(),
+                end: "2026-12-04T11:00:00+09:00".to_owned(),
+                all_day: false,
+            }
+        );
+        assert!(page.events[1].all_day);
+        assert_eq!(page.events[1].start, "2026-12-05");
+        assert_eq!(page.events[1].end, "2026-12-06");
+    }
+
+    #[test]
+    fn parse_calendar_events_skips_cancelled_and_incomplete_items() {
+        let body = r#"{
+            "items": [
+                {
+                    "id": "cancelled",
+                    "status": "cancelled",
+                    "start": {"dateTime": "2026-12-04T10:00:00+09:00"},
+                    "end": {"dateTime": "2026-12-04T11:00:00+09:00"}
+                },
+                {
+                    "id": "incomplete",
+                    "summary": "開始時刻なし",
+                    "end": {"dateTime": "2026-12-04T11:00:00+09:00"}
+                },
+                {
+                    "id": "valid",
+                    "start": {"dateTime": "2026-12-04T12:00:00+09:00"},
+                    "end": {"dateTime": "2026-12-04T13:00:00+09:00"}
+                }
+            ]
+        }"#;
+
+        let page = parse_calendar_events(body).expect("valid response");
+        assert!(!page.has_more);
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].id, "valid");
+        assert_eq!(page.events[0].summary, "(タイトルなし)");
+    }
+
+    #[test]
+    fn parse_calendar_events_rejects_malformed_json() {
+        assert!(parse_calendar_events("not json").is_err());
+    }
+
+    #[test]
+    fn parse_calendar_events_detects_next_page_token() {
+        let page = parse_calendar_events(r#"{"nextPageToken":"next-page","items":[]}"#)
+            .expect("valid response");
+        assert!(page.has_more);
+        assert!(page.events.is_empty());
+    }
+
+    #[test]
+    fn parse_calendar_events_preserves_next_page_token_without_items() {
+        let page =
+            parse_calendar_events(r#"{"nextPageToken":"next-page"}"#).expect("valid response");
+        assert!(page.has_more);
+        assert!(page.events.is_empty());
     }
 }

@@ -24,9 +24,9 @@ use yuuka_discord::{rate_limit_message, DiscordManager, ManagerPorts, Prepared, 
 use yuuka_orchestrator::{ChatEngine, DbBotDirectory, DbMembership, InMemoryRateLimiter};
 use yuuka_services::{MetricsRegistry, ServiceContext};
 use yuuka_supervisor::{
-    build_app, build_supervised_services, build_tool_registry, ws_routes, MessengerRegistrationDm,
-    RegistryBotRuntime, RegistryBotViewRuntime, RegistryDiscordLive, RegistryLifecycle,
-    ServiceError, ShutdownToken, SupervisedService, Supervisor, TenantRegistry,
+    build_app, build_supervised_services, build_tool_registry_with_calendar, ws_routes,
+    MessengerRegistrationDm, RegistryBotRuntime, RegistryBotViewRuntime, RegistryDiscordLive,
+    RegistryLifecycle, ServiceError, ShutdownToken, SupervisedService, Supervisor, TenantRegistry,
 };
 use yuuka_web::{AppState, Db, WebConfig};
 
@@ -135,8 +135,6 @@ async fn run() -> Result<(), String> {
     //      操作履歴レコーダー（Node actionRecorder の in-memory フォールバック相当）はプロセス内で 1 つ
     //      共有し、FC ループ（書き）とツール `getRecentActionHistory`（読み）へ同じ Arc を渡す。
     let action_recorder = Arc::new(yuuka_core::ActionRecorder::new());
-    let tool_registry = build_tool_registry(&db, crypto.clone(), Some(action_recorder.clone()))
-        .map_err(|e| format!("build tool registry: {e}"))?;
     // Google/MCP の実 HTTP に使う共有 reqwest クライアント（接続プール共有・30s タイムアウト）。MCP 実 HTTP
     // クライアントは ChatEngine（動的ツール探索）と MCP ルート（tools/list・dashboard・proxy）で同一
     // インスタンスを共有し、`Mcp-Session-Id` のプロセス内キャッシュを 1 つに統一する（A4・SSRF ガード付き）。
@@ -186,6 +184,15 @@ async fn run() -> Result<(), String> {
             Arc::new(yuuka_google::NullCalendar),
         )
     };
+    // Google Calendar クライアント生成後に、読み取りツールを含むレジストリを構築する。
+    let tool_registry = build_tool_registry_with_calendar(
+        &db,
+        crypto.clone(),
+        Some(action_recorder.clone()),
+        google_calendar.clone(),
+    )
+    .map_err(|e| format!("build tool registry: {e}"))?;
+
     let chat_engine = Arc::new(
         ChatEngine::with_real_gemini(
             db.clone(),

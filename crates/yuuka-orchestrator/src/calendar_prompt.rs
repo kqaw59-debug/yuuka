@@ -73,6 +73,19 @@ mod tests {
         ) -> Result<Vec<CalendarSummary>, GoogleError> {
             Ok(Vec::new())
         }
+        async fn list_events_for_account(
+            &self,
+            _user_id: &str,
+            _account_id: i64,
+            _calendar_id: &str,
+            _time_min: &str,
+            _time_max: &str,
+        ) -> Result<yuuka_google::CalendarEventsPage, GoogleError> {
+            Ok(yuuka_google::CalendarEventsPage {
+                events: Vec::new(),
+                has_more: false,
+            })
+        }
         fn invalidate_user(&self, _user_id: &str) {}
         fn invalidate_account(&self, _account_id: i64) {}
     }

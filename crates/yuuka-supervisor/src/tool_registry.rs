@@ -7,7 +7,13 @@
 
 use std::sync::Arc;
 
-use yuuka_core::{ActionRecorder, Tool, ToolError};
+use async_trait::async_trait;
+use chrono::{Days, Local, NaiveDate, TimeZone};
+use serde_json::{json, Value};
+use yuuka_core::tool::FunctionDeclaration;
+use yuuka_core::{ActionRecorder, Tool, ToolContext, ToolError, ToolName, ToolOutcome};
+use yuuka_google::{BotGoogleMode, CalendarPort};
+
 use yuuka_crypto::SystemCrypto;
 use yuuka_tools::{NativeProvider, ToolRegistry};
 use yuuka_web::Db;
@@ -23,8 +29,27 @@ pub fn build_native_provider(
     crypto: Option<Arc<SystemCrypto>>,
     recorder: Option<Arc<ActionRecorder>>,
 ) -> Result<NativeProvider, ToolError> {
+    build_native_provider_inner(db, crypto, recorder, None)
+}
+
+/// Google Calendar 読み取りツールを含む NativeProvider を作る。
+pub fn build_native_provider_with_calendar(
+    db: &Db,
+    crypto: Option<Arc<SystemCrypto>>,
+    recorder: Option<Arc<ActionRecorder>>,
+    calendar: Arc<dyn CalendarPort>,
+) -> Result<NativeProvider, ToolError> {
+    build_native_provider_inner(db, crypto, recorder, Some(calendar))
+}
+
+fn build_native_provider_inner(
+    db: &Db,
+    crypto: Option<Arc<SystemCrypto>>,
+    recorder: Option<Arc<ActionRecorder>>,
+    calendar: Option<Arc<dyn CalendarPort>>,
+) -> Result<NativeProvider, ToolError> {
     let mut provider = NativeProvider::new();
-    for tool in all_domain_tools(db, crypto, recorder)? {
+    for tool in all_domain_tools(db, crypto, recorder, calendar)? {
         provider.register(tool)?;
     }
     Ok(provider)
@@ -43,6 +68,17 @@ pub fn build_tool_registry(
     Ok(ToolRegistry::new().with_provider(Arc::new(provider)))
 }
 
+/// Google Calendar 読み取りツールを含む ToolRegistry を作る。
+pub fn build_tool_registry_with_calendar(
+    db: &Db,
+    crypto: Option<Arc<SystemCrypto>>,
+    recorder: Option<Arc<ActionRecorder>>,
+    calendar: Arc<dyn CalendarPort>,
+) -> Result<ToolRegistry, ToolError> {
+    let provider = build_native_provider_with_calendar(db, crypto, recorder, calendar)?;
+    Ok(ToolRegistry::new().with_provider(Arc::new(provider)))
+}
+
 /// 各ドメインクレートの `tools(db)` を 1 本のリストへ集約する。
 ///
 /// 新ドメイン/新ツールはここに 1 行足す（依存の向きは supervisor → domains のまま）。
@@ -53,6 +89,7 @@ fn all_domain_tools(
     db: &Db,
     crypto: Option<Arc<SystemCrypto>>,
     recorder: Option<Arc<ActionRecorder>>,
+    calendar: Option<Arc<dyn CalendarPort>>,
 ) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
     // 対話ブラウザの共有マネージャ。browser 対話 6 ツールと credential の browserFillCredential が
     // **同一 chromium セッション**を共有するため、ここで 1 つ作って両方へ注入する。
@@ -84,8 +121,226 @@ fn all_domain_tools(
     all.extend(yuuka_chart::tools()?);
     // browser 系（secretary・chromium）。batch1（CLI）+ batch2（対話 6・CDP）。共有 manager 注入。
     all.extend(yuuka_browser::tools(browser_manager)?);
+    // Google Calendar は読み取り専用。既存の listSchedules（ローカル DB）とは別ツール。
+    if let Some(calendar) = calendar {
+        all.push(Arc::new(ListCalendarEventsTool {
+            name: ToolName::checked("listCalendarEvents".to_owned())?,
+            db: db.clone(),
+            calendar,
+        }));
+    }
     // persona はツール関数を持たない（web 管理）。
     Ok(all)
+}
+
+/// Google Calendar の予定を読み取る Native Tool（書き込み操作は持たない）。
+struct ListCalendarEventsTool {
+    name: ToolName,
+    db: Db,
+    calendar: Arc<dyn CalendarPort>,
+}
+
+fn calendar_tool_error(message: impl Into<String>) -> ToolError {
+    ToolError::Execution(message.into())
+}
+
+fn parse_calendar_date(
+    value: Option<String>,
+    default: NaiveDate,
+    label: &str,
+) -> Result<NaiveDate, ToolError> {
+    match value {
+        None => Ok(default),
+        Some(value) => NaiveDate::parse_from_str(&value, "%Y-%m-%d").map_err(|_| {
+            ToolError::InvalidArguments(format!("{label} は YYYY-MM-DD 形式で指定してください。"))
+        }),
+    }
+}
+
+fn calendar_date_argument(
+    args: &Value,
+    key: &str,
+    label: &str,
+) -> Result<Option<String>, ToolError> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(ToolError::InvalidArguments(format!(
+            "{label} は YYYY-MM-DD 形式の文字列で指定してください。"
+        ))),
+    }
+}
+
+fn local_midnight_rfc3339(date: NaiveDate) -> Result<String, ToolError> {
+    let naive = date
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| calendar_tool_error("日付を日時に変換できませんでした。"))?;
+    Local
+        .from_local_datetime(&naive)
+        .single()
+        .map(|value| value.to_rfc3339())
+        .ok_or_else(|| calendar_tool_error("指定日のローカル時刻を解決できませんでした。"))
+}
+
+#[async_trait]
+impl Tool for ListCalendarEventsTool {
+    fn declaration(&self) -> FunctionDeclaration {
+        FunctionDeclaration {
+            name: self.name.clone(),
+            description: "Google カレンダーに登録されている予定を読み取る。予定の確認・検索専用で、登録・変更・削除は行わない。日付省略時は今日から7日間。取得期間は最大31日、取得件数は最大100件。"
+                .to_owned(),
+            parameters_json_schema: json!({
+                "type": "object",
+                "properties": {
+                    "start_date": {
+                        "type": "string",
+                        "description": "取得開始日（YYYY-MM-DD）。省略時は今日。文字列で指定する。"
+                    },
+                    "end_date": {
+                        "type": "string",
+                        "description": "取得終了日（YYYY-MM-DD、当日を含む）。省略時は開始日から6日後。文字列で指定する。"
+                    }
+                }
+            }),
+            requires_confirmation: false,
+        }
+    }
+
+    async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutcome, ToolError> {
+        let today = Local::now().date_naive();
+        let start_date = parse_calendar_date(
+            calendar_date_argument(&args, "start_date", "start_date")?,
+            today,
+            "start_date",
+        )?;
+        let default_end = start_date
+            .checked_add_days(Days::new(6))
+            .ok_or_else(|| calendar_tool_error("終了日を計算できませんでした。"))?;
+        let end_date = parse_calendar_date(
+            calendar_date_argument(&args, "end_date", "end_date")?,
+            default_end,
+            "end_date",
+        )?;
+
+        if end_date < start_date {
+            return Err(ToolError::InvalidArguments(
+                "end_date は start_date 以降の日付にしてください。".to_owned(),
+            ));
+        }
+        let span = (end_date - start_date).num_days();
+        if span > 30 {
+            return Err(ToolError::InvalidArguments(
+                "一度に取得できる期間は最大31日間です。".to_owned(),
+            ));
+        }
+        let exclusive_end = end_date
+            .checked_add_days(Days::new(1))
+            .ok_or_else(|| calendar_tool_error("終了日時を計算できませんでした。"))?;
+
+        // Bot の選択設定を尊重しつつ、選択アカウントの所有者を必ず発話者と照合する。
+        let mode = if ctx.bot_id.as_str() == yuuka_core::BotId::SYSTEM_DEFAULT {
+            // 共有秘書は Bot 共通のアカウント設定を使わず、発話者本人の Primary を使う。
+            BotGoogleMode::Primary
+        } else {
+            yuuka_google::repo::get_bot_google_mode(&self.db, ctx.bot_id.as_str())
+                .await
+                .map_err(|e| {
+                    calendar_tool_error(format!("Google アカウント設定を取得できません: {e}"))
+                })?
+        };
+
+        let (account_id, calendar_id) = match mode {
+            BotGoogleMode::None => {
+                return Err(calendar_tool_error(
+                    "この Bot では Google カレンダー連携が無効です。",
+                ));
+            }
+            BotGoogleMode::Primary => {
+                let account =
+                    yuuka_google::repo::get_primary_account(&self.db, ctx.user_id.as_str())
+                        .await
+                        .map_err(|e| {
+                            calendar_tool_error(format!("Google アカウントを取得できません: {e}"))
+                        })?
+                        .ok_or_else(|| {
+                            calendar_tool_error("Google アカウントが連携されていません。")
+                        })?;
+                (account.id, account.calendar_id)
+            }
+            BotGoogleMode::Account(id) => {
+                let account = yuuka_google::repo::get_account(&self.db, id)
+                    .await
+                    .map_err(|e| {
+                        calendar_tool_error(format!("Google アカウントを取得できません: {e}"))
+                    })?
+                    .ok_or_else(|| {
+                        calendar_tool_error("選択された Google アカウントが見つかりません。")
+                    })?;
+                if account.user_id != ctx.user_id.as_str() {
+                    return Err(calendar_tool_error(
+                        "選択された Google アカウントは発話者本人のものではありません。",
+                    ));
+                }
+                (account.id, account.calendar_id)
+            }
+        };
+
+        let calendar_id = calendar_id
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "primary".to_owned());
+        let time_min = local_midnight_rfc3339(start_date)?;
+        let time_max = local_midnight_rfc3339(exclusive_end)?;
+
+        let events = self
+            .calendar
+            .list_events_for_account(
+                ctx.user_id.as_str(),
+                account_id,
+                &calendar_id,
+                &time_min,
+                &time_max,
+            )
+            .await
+            .map_err(|e| {
+                calendar_tool_error(match e {
+                    yuuka_google::GoogleError::NotConfigured => {
+                        "Google カレンダー連携が設定されていません。".to_owned()
+                    }
+                    yuuka_google::GoogleError::Upstream(message) => {
+                        format!("Google カレンダーから予定を取得できませんでした: {message}")
+                    }
+                })
+            })?;
+
+        let count = events.events.len();
+        let truncated_possible = events.has_more;
+        let event_list = events.events;
+        let message = if count == 0 && !truncated_possible {
+            format!(
+                "{} から {} までの Google カレンダーの予定はありません。",
+                start_date, end_date
+            )
+        } else if truncated_possible {
+            format!(
+                "{} から {} までの予定を {} 件取得しました。次のページにも予定があります。",
+                start_date, end_date, count
+            )
+        } else {
+            format!(
+                "{} から {} までの Google カレンダーの予定を {} 件取得しました。",
+                start_date, end_date, count
+            )
+        };
+
+        Ok(ToolOutcome::from_payload(json!({
+            "success": true,
+            "message": message,
+            "start_date": start_date.to_string(),
+            "end_date": end_date.to_string(),
+            "truncated_possible": truncated_possible,
+            "events": event_list
+        })))
+    }
 }
 
 #[cfg(test)]
