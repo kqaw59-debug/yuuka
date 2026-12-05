@@ -2,6 +2,8 @@
 //!
 //! 現状は policy URL と HTTPS 判定のみ。後続で `yuuka_core::Config` から構築する。
 
+use std::path::{Path, PathBuf};
+
 /// web 層の実行時設定。
 #[derive(Debug, Clone, Default)]
 pub struct WebConfig {
@@ -21,6 +23,9 @@ pub struct WebConfig {
     /// タイムライン メディアの保存ディレクトリ（Node `MEDIA_DIR = cwd/data/media`）。
     /// `from_core` は `data/media`（cwd 相対）を設定する。`Default` は空（媒体経路を使わないテスト用）。
     pub media_dir: std::path::PathBuf,
+    /// PWA 受信 PDF の一時保存ディレクトリ。通常のメディア・Google Drive バックアップとは分離する。
+    /// `from_core` は SQLite DB と同じデータディレクトリ配下に設定する。
+    pub pdf_dir: PathBuf,
     /// 公開ベース URL（`config.base_url`・Webhook 受信 URL の生成等に使う）。`None`（`BASE_URL` 未設定）は
     /// 相対 URL へフォールバックする（Node `buildHookUrl`）。
     pub base_url: Option<String>,
@@ -41,9 +46,60 @@ impl WebConfig {
             allowed_host: crate::csrf::allowed_host_from_base_url(cfg.base_url.as_deref()),
             trusted_proxies: cfg.trusted_proxies.clone(),
             media_dir: std::path::PathBuf::from("data/media"),
+            pdf_dir: pdf_dir_from_db_path(&cfg.db_path),
             base_url: cfg.base_url.clone(),
             db_path: cfg.db_path.to_string_lossy().into_owned(),
             reminder_cron: cfg.reminder_cron.clone(),
         }
+    }
+}
+
+/// DB ファイルの親ディレクトリ配下に PDF 専用領域を配置する。
+/// DB パスがファイル名だけの場合は、既定の `data` を使用する。
+fn pdf_dir_from_db_path(db_path: &Path) -> PathBuf {
+    let data_dir = db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("data"));
+    data_dir.join("attachments").join("incoming")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pdf_dir_from_db_path, WebConfig};
+    use std::io::Write;
+    use std::path::Path;
+
+    #[test]
+    fn from_core_derives_pdf_dir_from_configured_db_path() {
+        let mut file = tempfile::NamedTempFile::new().expect("temp config");
+        file.write_all(b"DB_PATH: \"./data/yuuka.db\"\n")
+            .expect("write config");
+        let core = yuuka_core::Config::load_and_validate(file.path()).expect("load core config");
+
+        let web = WebConfig::from_core(&core);
+
+        assert_eq!(web.db_path, "./data/yuuka.db");
+        assert_eq!(web.pdf_dir, Path::new("./data/attachments/incoming"));
+    }
+
+    #[test]
+    fn pdf_dir_uses_db_parent_directory() {
+        assert_eq!(
+            pdf_dir_from_db_path(Path::new("./data/yuuka.db")),
+            Path::new("./data/attachments/incoming")
+        );
+        assert_eq!(
+            pdf_dir_from_db_path(Path::new("/srv/yuuka/db/yuuka.db")),
+            Path::new("/srv/yuuka/db/attachments/incoming")
+        );
+    }
+
+    #[test]
+    fn pdf_dir_uses_data_when_db_path_has_no_parent() {
+        assert_eq!(
+            pdf_dir_from_db_path(Path::new("yuuka.db")),
+            Path::new("data/attachments/incoming")
+        );
     }
 }

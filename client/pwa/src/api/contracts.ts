@@ -51,3 +51,23 @@ export type ChatMessage = {
  * に現れたら完了（失敗・タイムアウト時もサーバーが終端のエラー応答を保存するため必ず現れる）。
  */
 export type ChatSendAccepted = { status: 'pending'; sinceId: string }
+
+
+/** PWA PDF のアップロード応答。 */
+export type PdfUpload = {
+  id: string
+  original_name: string
+  status: 'uploaded'
+  expires_at: string
+}
+
+/** PWA PDF の状態・ローカル抽出結果。 */
+export type PdfDocument = {
+  id: string
+  original_name: string
+  status: 'uploaded' | 'extracting' | 'extracted' | 'analyzing' | 'completed' | 'failed'
+  page_count: number | null
+  extracted_text: string | null
+  analysis_result: string | null
+  expires_at: string
+}

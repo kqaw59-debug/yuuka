@@ -18,10 +18,10 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::Response;
-use axum::routing::{get, patch};
+use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use tokio::time::timeout;
@@ -99,6 +99,19 @@ pub fn routes_with(
             get(chat_history).post(chat_send),
         )
         .route("/api/client/chat/attachments/{id}", get(chat_attachment))
+        .route(
+            "/api/client/pdfs",
+            post(crate::pdf_upload::upload).layer(DefaultBodyLimit::max(11 * 1024 * 1024)),
+        )
+        .route("/api/client/pdfs/{id}", get(crate::pdf_routes::get))
+        .route(
+            "/api/client/pdfs/{id}/extract",
+            post(crate::pdf_routes::extract),
+        )
+        .route(
+            "/api/client/pdfs/{id}/analyze",
+            post(crate::pdf_routes::analyze),
+        )
         .layer(Extension(engine))
         .layer(Extension(rate_limiter))
         .layer(Extension(InFlightTurns::default()))

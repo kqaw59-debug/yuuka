@@ -16,6 +16,9 @@
 pub mod date_util;
 pub mod dto;
 pub mod error;
+pub mod pdf_extract;
+pub mod pdf_routes;
+pub mod pdf_upload;
 pub mod recovery;
 pub mod references;
 pub mod routes;

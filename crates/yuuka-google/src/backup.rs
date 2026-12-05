@@ -894,6 +894,34 @@ mod tests {
     }
 
     #[test]
+    fn export_excludes_incoming_pdf_rows() {
+        // PDF の管理情報・抽出テキストは、Google Drive バックアップへ含めない。
+        // スキーマ定義はコピーされるが、incoming_pdfs はユーザー別コピー対象外。
+        let src = source_db();
+        src.execute_batch(
+            "CREATE TABLE incoming_pdfs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, extracted_text TEXT);             INSERT INTO incoming_pdfs (id, user_id, extracted_text)              VALUES ('pdf1', 'alice', '秘密の抽出テキスト');",
+        )
+        .expect("incoming_pdfs fixture");
+
+        let dest = Connection::open_in_memory().expect("dest");
+        export_user_data(&src, &dest, "alice").expect("export");
+
+        let table_exists: i64 = dest
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'incoming_pdfs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_exists, 1, "テーブル定義はコピーされる");
+
+        let rows: i64 = dest
+            .query_row("SELECT COUNT(*) FROM incoming_pdfs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "PDF の行データはコピーされない");
+    }
+
+    #[test]
     fn export_preserves_column_order() {
         // dest スキーマは src と同一定義でコピーされるため列順が保たれ、値が正しい列へ入る。
         let src = source_db();

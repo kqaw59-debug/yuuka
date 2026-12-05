@@ -21,10 +21,13 @@ yuuka-persona.workspace = true         # PersonaRepo 再利用
 axum.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 serde_json.workspace = true
 chrono.workspace = true                # JST 日境界・startsAt/endsAt の UTC ISO8601 変換
 tracing.workspace = true
-tokio.workspace = true                 # チャット送信のターン全体タイムアウト（issue #41・§チャット送信の設計）
+tokio.workspace = true
+getrandom.workspace = true
+lopdf = { version = "0.47.0", default-features = false }                 # チャット送信のターン全体タイムアウト（issue #41・§チャット送信の設計）
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

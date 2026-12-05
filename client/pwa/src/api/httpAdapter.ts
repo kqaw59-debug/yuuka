@@ -1,5 +1,5 @@
 import type { AgentGateway } from './gateway'
-import type { AgentSettings, ChatMessage, ChatSendAccepted, SharedNote, Todo, Transaction } from './contracts'
+import type { AgentSettings, ChatMessage, ChatSendAccepted, PdfDocument, PdfUpload, SharedNote, Todo, Transaction } from './contracts'
 import { pollForChatReply, type ChatPollOptions } from './chatPolling'
 import { request } from './http'
 
@@ -24,6 +24,20 @@ export const httpAgentGateway: AgentGateway = {
   listTransactions: (month: string) => request(`/api/client/finance/transactions?month=${month}`),
   createTransaction: (transaction: Omit<Transaction, 'id'>) => request('/api/client/finance/transactions', { method: 'POST', body: JSON.stringify(transaction) }),
   listChatMessages,
+  uploadPdf: (file: File) => {
+    const body = new FormData()
+    body.append('file', file)
+    return request<PdfUpload>('/api/client/pdfs', { method: 'POST', body })
+  },
+  extractPdf: (id: string) =>
+    request<PdfDocument>(`/api/client/pdfs/${encodeURIComponent(id)}/extract`, { method: 'POST', body: undefined }),
+  getPdf: (id: string) =>
+    request<PdfDocument>(`/api/client/pdfs/${encodeURIComponent(id)}`),
+  analyzePdf: (id: string, consent: true) =>
+    request<PdfDocument>(`/api/client/pdfs/${encodeURIComponent(id)}/analyze`, {
+      method: 'POST',
+      body: JSON.stringify({ consent }),
+    }),
   // 202 Accepted（応答はバックグラウンド生成）→ 履歴を sinceId 起点でポーリングして完了を検知する。
   sendChatMessage: async (content: string, options?: Pick<ChatPollOptions, 'onTick' | 'signal'>) => {
     const accepted = await request<ChatSendAccepted>('/api/client/chat/messages', { method: 'POST', body: JSON.stringify({ content }), signal: options?.signal })

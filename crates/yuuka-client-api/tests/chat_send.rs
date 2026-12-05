@@ -993,3 +993,353 @@ async fn restart_recovery_terminates_polling_for_an_orphaned_turn() {
         "通知行は文脈から除外される: {context:?}"
     );
 }
+
+/// PDF アップロードの認証と一時ファイル保存を HTTP 経由で検証する。
+#[tokio::test]
+async fn pdf_upload_requires_authentication_and_saves_file() {
+    let (db, _db_path) = fresh_db();
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pdf_dir =
+        std::env::temp_dir().join(format!("yuuka_pdf_upload_it_{}_{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&pdf_dir);
+
+    let engine = engine_with(db.clone(), None, "unused");
+    let rate_limiter: Arc<dyn RateLimiter> = Arc::new(InMemoryRateLimiter::new(db.clone()));
+    let mut config = WebConfig::default();
+    config.pdf_dir = pdf_dir.clone();
+    let state = AppState::new(Arc::new(FakeAuth), config, db);
+    let app = yuuka_client_api::routes_with(engine, rate_limiter).with_state(state);
+
+    let boundary = "yuuka-pdf-test-boundary";
+    let body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"sample.pdf\"\r\n\
+         Content-Type: application/pdf\r\n\
+         \r\n\
+         %PDF-1.4\n% test PDF\n\
+         \r\n--{boundary}--\r\n"
+    );
+
+    // 認証なしでは拒否される。
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/client/pdfs")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    // 認証済みユーザーなら保存される。
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/client/pdfs")
+                .header("cookie", "__Host-yuuka-session=u1")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response_body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let json: Value = serde_json::from_slice(&response_body).unwrap();
+
+    assert_eq!(json["original_name"], "sample.pdf");
+    assert_eq!(json["status"], "uploaded");
+    assert!(json["id"].as_str().unwrap().starts_with("pdf_"));
+
+    let files: Vec<_> = std::fs::read_dir(&pdf_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+
+    let saved = std::fs::read(&files[0]).unwrap();
+    assert!(saved.starts_with(b"%PDF-1.4"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // PDFヘッダーがないファイルは拒否される。
+    let invalid_body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"not-pdf.txt\"\r\n\
+         Content-Type: application/pdf\r\n\
+         \r\n\
+         this is not a PDF\r\n\
+         --{boundary}--\r\n"
+    );
+    let invalid_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/client/pdfs")
+                .header("cookie", "__Host-yuuka-session=u1")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(invalid_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_response.status(), StatusCode::BAD_REQUEST);
+
+    // PDF本体が10 MiBを1バイト超える場合は拒否される。
+    let mut oversized_body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"large.pdf\"\r\n\
+         Content-Type: application/pdf\r\n\
+         \r\n\
+         %PDF-1.7\n"
+    )
+    .into_bytes();
+    oversized_body.resize(
+        oversized_body.len() + 10 * 1024 * 1024 + 1 - b"%PDF-1.7\n".len(),
+        b'A',
+    );
+    oversized_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let oversized_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/client/pdfs")
+                .header("cookie", "__Host-yuuka-session=u1")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(oversized_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oversized_response.status(), StatusCode::BAD_REQUEST);
+
+    // file フィールドが2つある場合は拒否される。
+    let multiple_body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"one.pdf\"\r\n\
+         Content-Type: application/pdf\r\n\
+         \r\n\
+         %PDF-1.4\n\
+         \r\n--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"two.pdf\"\r\n\
+         Content-Type: application/pdf\r\n\
+         \r\n\
+         %PDF-1.4\n\
+         \r\n--{boundary}--\r\n"
+    );
+    let multiple_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/client/pdfs")
+                .header("cookie", "__Host-yuuka-session=u1")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(multiple_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(multiple_response.status(), StatusCode::BAD_REQUEST);
+
+    // 失敗したアップロードによるファイル残存がない。
+    let files_after_rejections: Vec<_> = std::fs::read_dir(&pdf_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files_after_rejections.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&pdf_dir);
+}
+
+/// PDF の所有者分離と HTTP 経由のローカル抽出を検証する。
+#[tokio::test]
+async fn pdf_extract_is_owner_scoped_and_returns_extracted_text() {
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let (db, _db_path) = fresh_db();
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pdf_dir =
+        std::env::temp_dir().join(format!("yuuka_pdf_extract_it_{}_{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&pdf_dir);
+
+    let mut document = Document::with_version("1.5");
+    let pages_id = document.new_object_id();
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT\n/F1 12 Tf\n100 700 Td\n(Owner scoped PDF text) Tj\nET\n".to_vec(),
+    ));
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "F1" => font_id }
+        },
+        "Contents" => content_id,
+    });
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    document.trailer.set("Root", catalog_id);
+    let mut pdf_bytes = Vec::new();
+    document
+        .save_to(&mut pdf_bytes)
+        .expect("serialize test PDF");
+
+    let engine = engine_with(db.clone(), None, "unused");
+    let rate_limiter: Arc<dyn RateLimiter> = Arc::new(InMemoryRateLimiter::new(db.clone()));
+    let mut config = WebConfig::default();
+    config.pdf_dir = pdf_dir.clone();
+    let state = AppState::new(Arc::new(FakeAuth), config, db);
+    let app = yuuka_client_api::routes_with(engine, rate_limiter).with_state(state);
+
+    let boundary = "yuuka-pdf-extract-boundary";
+    let mut body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"owner-test.pdf\"\r\n\
+         Content-Type: application/pdf\r\n\
+         \r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(&pdf_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let upload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/client/pdfs")
+                .header("cookie", "__Host-yuuka-session=u1")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(upload.status(), StatusCode::CREATED);
+    let upload_body = to_bytes(upload.into_body(), 1024 * 1024).await.unwrap();
+    let uploaded: Value = serde_json::from_slice(&upload_body).unwrap();
+    let id = uploaded["id"].as_str().unwrap().to_owned();
+
+    // 別ユーザーからは状態も抽出テキストも取得できない。
+    let other_user_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/client/pdfs/{id}"))
+                .header("cookie", "__Host-yuuka-session=u2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other_user_get.status(), StatusCode::NOT_FOUND);
+
+    // 所有者本人にはアップロード状態が見える。
+    let owner_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/client/pdfs/{id}"))
+                .header("cookie", "__Host-yuuka-session=u1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(owner_get.status(), StatusCode::OK);
+    let owner_body = to_bytes(owner_get.into_body(), 1024 * 1024).await.unwrap();
+    let owner_json: Value = serde_json::from_slice(&owner_body).unwrap();
+    assert_eq!(owner_json["status"], "uploaded");
+
+    // 所有者本人が抽出を実行すると、ローカル抽出結果が返る。
+    let extract = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/client/pdfs/{id}/extract"))
+                .header("cookie", "__Host-yuuka-session=u1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(extract.status(), StatusCode::OK);
+    let extract_body = to_bytes(extract.into_body(), 1024 * 1024).await.unwrap();
+    let extracted: Value = serde_json::from_slice(&extract_body).unwrap();
+    assert_eq!(extracted["status"], "extracted");
+    assert_eq!(extracted["page_count"], 1);
+    assert!(extracted["extracted_text"]
+        .as_str()
+        .unwrap()
+        .contains("Owner scoped PDF text"));
+
+    // 抽出完了後も、別ユーザーからは取得できない。
+    let other_user_after_extract = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/client/pdfs/{id}"))
+                .header("cookie", "__Host-yuuka-session=u2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other_user_after_extract.status(), StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&pdf_dir);
+}

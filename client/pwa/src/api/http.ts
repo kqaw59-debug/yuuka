@@ -21,7 +21,11 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
     // `include` keeps the session cookie working both through Vite's dev
     // proxy and when the Client is served from the Yuuka origin.
     credentials: 'include',
-    headers: { 'content-type': 'application/json', ...init?.headers },
+    // FormData はブラウザに boundary を含む Content-Type を設定させる。
+    // JSON リクエストだけ application/json を既定値にする。
+    headers: init?.body instanceof FormData
+      ? { ...init?.headers }
+      : { 'content-type': 'application/json', ...init?.headers },
   })
   if (!response.ok) throw new ApiError(`Request failed: ${response.status}`, response.status, await readServerMessage(response))
   return response.json() as Promise<T>

@@ -10,6 +10,7 @@
 //! - DDL 所有権は Rust 側に移行済み。`refinery` による前方専用マイグレーションを
 //!   適用する（[`schema::run_migrations`]）。
 
+pub mod incoming_pdfs;
 pub mod pool;
 pub mod schema;
 pub mod writer;
@@ -133,6 +134,7 @@ mod tests {
         conn.execute_batch(
             "DROP TABLE refinery_schema_history; \
              DROP TABLE bot_channels; \
+             DROP TABLE incoming_pdfs; \
              DROP INDEX idx_message_attachments_message_log_id; \
              DROP TABLE message_attachments; \
              ALTER TABLE message_logs DROP COLUMN rich_content; \

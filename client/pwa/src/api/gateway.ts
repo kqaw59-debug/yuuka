@@ -1,5 +1,5 @@
 import type { ChatPollOptions } from './chatPolling'
-import type { AgentSettings, CalendarEvent, ChatMessage, FinanceSummary, HealthStatus, SharedNote, Todo, Transaction } from './contracts'
+import type { AgentSettings, CalendarEvent, ChatMessage, FinanceSummary, HealthStatus, PdfDocument, PdfUpload, SharedNote, Todo, Transaction } from './contracts'
 
 /** UI が依存する唯一の API 契約。バックエンド仕様変更時は adapter だけを変更する。 */
 export interface AgentGateway {
@@ -17,6 +17,10 @@ export interface AgentGateway {
   listTransactions(month: string): Promise<Transaction[]>
   createTransaction(transaction: Omit<Transaction, 'id'>): Promise<Transaction>
   listChatMessages(): Promise<ChatMessage[]>
+  uploadPdf(file: File): Promise<PdfUpload>
+  extractPdf(id: string): Promise<PdfDocument>
+  getPdf(id: string): Promise<PdfDocument>
+  analyzePdf(id: string, consent: true): Promise<PdfDocument>
   /**
    * メッセージを送り、エージェントの応答が届くまで待って返す。サーバーは重いターンを非同期実行する
    * （`202` + 履歴のポーリング）ため、この呼び出しは数十秒〜数分かかりうる。`onTick` で待機中の

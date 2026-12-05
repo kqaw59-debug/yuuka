@@ -116,6 +116,7 @@ async fn run() -> Result<(), String> {
         cfg.session_ttl_days,
     ));
     let web_config = WebConfig::from_core(&cfg);
+    let pdf_dir = web_config.pdf_dir.clone();
     let state = AppState::new(auth, web_config, db.clone());
 
     // 4.5) 認証発行ランタイム（P1-1）。セッション発行・Gemini キー暗号化・保留登録・DM ポート・
@@ -482,7 +483,8 @@ async fn run() -> Result<(), String> {
             Arc::new(PlaybookRunnerAdapter {
                 engine: chat_engine.clone(),
             }),
-        );
+        )
+        .with_pdf_dir(pdf_dir);
         // 定期バックアップの実行ポートを注入（実 Drive クライアントがあれば live・無ければ NullBackupRunner
         // 据え置き＝走査はするが実行は失敗）。手動 trigger（settings）と同一の GoogleBackupClient を共有する。
         if let Some(client) = google_backup_client.clone() {

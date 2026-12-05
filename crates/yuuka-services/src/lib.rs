@@ -32,6 +32,7 @@ mod birthday;
 mod briefing;
 mod clipboard;
 mod payment_recurrence;
+mod pdf_cleanup;
 mod planned_payment;
 mod playbook_schedule;
 mod reminder;
@@ -60,6 +61,7 @@ pub fn build_services() -> Vec<Arc<dyn CronService>> {
         Arc::new(payment_recurrence::PaymentRecurrenceService),
         Arc::new(birthday::BirthdayReminderService),
         Arc::new(clipboard::ClipboardCleanupService),
+        Arc::new(pdf_cleanup::PdfCleanupService),
         Arc::new(metrics::MetricsLogService),
         Arc::new(playbook_schedule::PlaybookScheduleService),
         Arc::new(briefing::BriefingService),

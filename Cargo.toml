@@ -90,7 +90,7 @@ panic_in_result_fn = "deny"
 # foundation で実際に使う依存のみ features 展開。feature crate は Phase 0 では yuuka-core のみに依存する。
 tokio                    = { version = "1.52", features = ["full"] }
 thiserror                = "2.0.18"
-axum                     = { version = "0.8.9", features = ["ws", "macros"] }
+axum                     = { version = "0.8.9", features = ["ws", "macros", "multipart"] }
 tower                    = "0.5"
 tower-http               = { version = "0.6", features = ["fs", "compression-br", "compression-gzip", "set-header"] }  # 0.7 は axum 0.8.9 未対応の恐れ→0.6 固定
 hyper                    = "1"

@@ -4,6 +4,7 @@
 //! ここでしか作れない・§7.3）。各サービスの tick はこのコンテキストからスコープ無し repo と
 //! notifier を得る。`Clone` 可（Db/Arc/証憑いずれも安価に複製できる）。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use yuuka_core::CrossUserAccess;
@@ -29,6 +30,8 @@ pub struct ServiceContext {
     pub backup: Arc<dyn BackupRunner>,
     /// 横断（全ユーザー跨ぎ）アクセス証憑。cron の起点はここに限定される。
     pub cross: CrossUserAccess,
+    /// 期限切れ PDF の保存先。未設定なら PDF クリーンアップをスキップする。
+    pub pdf_dir: Option<PathBuf>,
 }
 
 impl ServiceContext {
@@ -48,7 +51,15 @@ impl ServiceContext {
             playbook_runner,
             backup: Arc::new(NullBackupRunner),
             cross: CrossUserAccess::for_scheduled_task(),
+            pdf_dir: None,
         }
+    }
+
+    /// PDF 保存先を設定する（supervisor が WebConfig から注入する）。
+    #[must_use]
+    pub fn with_pdf_dir(mut self, pdf_dir: PathBuf) -> Self {
+        self.pdf_dir = Some(pdf_dir);
+        self
     }
 
     /// バックアップ実行ポートを差し替える（main が `GoogleBackupClient` アダプタを注入する）。
